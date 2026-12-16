@@ -211,6 +211,41 @@ def test_phrase_promotes_file_and_opens_the_page_with_the_phrase(con, no_embedde
     assert "phrase" in first[0]["why"]
 
 
+@pytest.mark.parametrize("mode", ["keyword", "hybrid"])
+def test_preview_follows_stemmed_phrase_past_an_early_partial_match(con, no_embedder, mode):
+    text = "Database introduction. " + "context " * 60 + "Relational-databases explained."
+    con.execute("INSERT INTO files(path) VALUES('book.pdf')")
+    con.execute("INSERT INTO chunks(file_id,page,text) VALUES(1,3,?)", (text,))
+
+    hit = search(con, "relational database", mode)[0]
+    assert hit["page"] == 3
+    assert "Relational-databases" in hit["snippet"]
+
+
+def test_short_preview_keeps_context_before_a_late_match(con):
+    text = "A short introduction to the main forms of concurrency control in databases. " \
+           "Lost updates can occur when two writers overwrite each other."
+    con.execute("INSERT INTO files(path) VALUES('guide.pdf')")
+    con.execute("INSERT INTO chunks(file_id,page,text) VALUES(1,1,?)", (text,))
+    assert search(con, "lost updates", "keyword")[0]["snippet"] == text
+
+
+def test_keyword_filter_preserves_rank_across_batches(con, monkeypatch):
+    monkeypatch.setattr(search_module, "KEYWORD_BATCH", 2)
+    con.executemany("INSERT INTO files(id,path) VALUES(?,?)", [(1, "a.pdf"), (2, "b.pdf")])
+    con.executemany("INSERT INTO chunks(file_id,page,text) VALUES(?,?,?)", [
+        (1, 1, "engine"),
+        (1, 2, "fuel"),
+        (1, 3, "engine fuel"),
+        (1, 4, "engine fuel"),
+        (2, 5, "engine fuel in a much longer explanation"),
+    ])
+    query = "engine fuel garage"
+    assert search_module.keyword_ranks(con, query, n=3) == [3, 4, 5]
+    assert search_module.keyword_ranks(con, query, distinct_files=True) == [3, 5]
+    assert [hit["page"] for hit in search(con, query, "keyword")] == [3, 5]
+
+
 def test_identical_content_keeps_other_locations_and_fills_the_result_limit(con, fake):
     files = [(i, f"copies/report-{i}.pdf", "same") for i in range(1, 61)]
     files.extend([(61, "similar.pdf", "different"), (62, "standalone.pdf", None)])

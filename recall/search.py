@@ -30,6 +30,7 @@ class SemanticUnavailable(RuntimeError):
 
 
 KEYWORD_BATCH = 500
+SNIPPET_WIDTH = 220
 # An unverified legacy row gets its own integer key. SHA-256 keys are text.
 _CONTENT_KEY = "COALESCE(NULLIF(f.sha256, ''), f.id)"
 
@@ -85,6 +86,12 @@ def _semantic_query_text(q):
     return q
 
 
+def _keyword_expression(q, terms, phrase):
+    if phrase:
+        return '"' + " ".join(_tokenize(q)) + '"'
+    return " OR ".join(f'"{term}"' for term in terms)
+
+
 def keyword_ranks(con, q, n=50, *, distinct_files=False, distinct_contents=False, phrase=False):
     """Chunk ids ranked by BM25. A chunk matches if it contains any query word, but when the query has
     3+ meaningful words it must contain at least 2 of them: a single incidental word ("nodes", "speed up")
@@ -92,37 +99,49 @@ def keyword_ranks(con, q, n=50, *, distinct_files=False, distinct_contents=False
     terms = _query_terms(q)
     if not terms or n <= 0 or (phrase and len(terms) < 2):
         return []
-    query = ('"' + " ".join(_tokenize(q)) + '"' if phrase
-             else " OR ".join(f'"{term}"' for term in terms))
-    key = _CONTENT_KEY if distinct_contents else "c.file_id"
+    query = _keyword_expression(q, terms, phrase)
+    eligible = None
+    if not phrase and len(terms) >= 3:
+        eligible = _covered_chunks(con, terms)
+        if not eligible:
+            return []
+
+    # Rank in the full-text index first. Reading the chunk and file for every
+    # incidental word match is expensive, especially when few passages qualify.
     ranked = con.execute(
-        f"SELECT c.id, {key} FROM chunks_fts JOIN chunks c ON c.id=chunks_fts.rowid "
-        "JOIN files f ON c.file_id=f.id "
-        "WHERE chunks_fts MATCH ? ORDER BY rank, c.id", (query,))
+        "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rank, rowid", (query,))
+    key = _CONTENT_KEY if distinct_contents else "c.file_id"
     result, seen_files = [], set()
     while batch := ranked.fetchmany(KEYWORD_BATCH):
-        if not phrase and len(terms) >= 3:
-            ids = [cid for cid, _ in batch]
-            eligible = _covered_chunks(con, ids, terms)
-            batch = [(cid, fid) for cid, fid in batch if cid in eligible]
-        for cid, fid in batch:
-            if (distinct_files or distinct_contents) and fid in seen_files:
+        ids = [cid for (cid,) in batch if eligible is None or cid in eligible]
+        if not ids:
+            continue
+        if not (distinct_files or distinct_contents):
+            result.extend(ids[:n - len(result)])
+            if len(result) == n:
+                break
+            continue
+        marks = ",".join("?" for _ in ids)
+        groups = dict(con.execute(
+            f"SELECT c.id, {key} FROM chunks c JOIN files f ON f.id=c.file_id "
+            f"WHERE c.id IN ({marks})", ids))
+        for cid in ids:
+            if cid not in groups or groups[cid] in seen_files:
                 continue
-            seen_files.add(fid)
+            seen_files.add(groups[cid])
             result.append(cid)
             if len(result) == n:
                 return result
     return result
 
 
-def _covered_chunks(con, ids, terms):
-    # Count matches with the same FTS tokenizer and stemmer used for ranking.
-    marks = ",".join("?" for _ in ids)
+def _covered_chunks(con, terms):
+    # Read each term's matching IDs once, using the same tokenizer and stemmer
+    # as BM25. A second matching term makes the passage eligible.
     matches, covered = set(), set()
     for term in terms:
         for (cid,) in con.execute(
-                f"SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? AND rowid IN ({marks})",
-                (f'"{term}"', *ids)):
+                "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?", (f'"{term}"',)):
             if cid in matches:
                 covered.add(cid)
             matches.add(cid)
@@ -245,7 +264,9 @@ def _document_candidates(con, ranked_chunks, scored=False):
     return order, documents
 
 
-def snippet(text, q, width=220):
+def snippet(text, q, width=SNIPPET_WIDTH):
+    if len(text) <= width:
+        return text.strip()
     terms = [t for t in _tokenize(q) if t not in STOP]
     low = text.lower()
     pos = low.find(q.strip().lower())
@@ -254,6 +275,20 @@ def snippet(text, q, width=220):
     start = max(0, pos - width // 3)
     s = text[start:start + width].strip()
     return ("…" if start else "") + s + ("…" if start + width < len(text) else "")
+
+
+def _passage_snippet(con, passage, q, *, keyword, phrase):
+    text = passage["text"]
+    if keyword and len(text) > SNIPPET_WIDTH:
+        # FTS knows where the match occurs even with stemming, accents or
+        # punctuation. A literal substring search can miss the matching phrase.
+        expr = _keyword_expression(q, _query_terms(q), phrase)
+        row = con.execute(
+            "SELECT snippet(chunks_fts, 0, '', '', '…', 32) FROM chunks_fts "
+            "WHERE rowid=? AND chunks_fts MATCH ?", (passage["chunk_id"], expr)).fetchone()
+        if row:
+            return row[0]
+    return snippet(text, q)
 
 
 def _filename_key(stem):
@@ -387,7 +422,9 @@ def _search_passages(con, q, mode, top_files, require_semantic):
     for fid in order:
         sem_document = sem_documents.get(fid)
         kw_document = kw_documents.get(fid)
-        if fid in phrase_documents:
+        phrase_match = fid in phrase_documents
+        keyword_match = kw_document is not None or phrase_match
+        if phrase_match:
             document = phrase_documents[fid]
         elif fid == full_match:
             document = kw_document
@@ -399,11 +436,11 @@ def _search_passages(con, q, mode, top_files, require_semantic):
             document = sem_document or kw_document
         passage = document["best"]
         why = [label for label, present in (
-            ("keyword phrase match" if fid in phrase_documents else "keyword match",
-             kw_document is not None or fid in phrase_documents),
+            ("keyword phrase match" if phrase_match else "keyword match", keyword_match),
             ("semantic match", sem_document is not None)) if present]
+        preview = _passage_snippet(con, passage, q, keyword=keyword_match, phrase=phrase_match)
         results.append(dict(path=passage["path"], page=passage["page"],
-                            snippet=snippet(passage["text"], q), why=" + ".join(why),
+                            snippet=preview, why=" + ".join(why),
                             semantic_score=sim.get(passage["chunk_id"])))
         if len(results) == top_files:
             break
